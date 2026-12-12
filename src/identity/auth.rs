@@ -16,31 +16,30 @@
 use std::io;
 use std::path::PathBuf;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use itertools::Itertools;
+
+use crate::strng::Strng;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthSource {
-    // JWT authentication source which contains the token file path and the cluster id.
+    // Bearer token file path and cluster ID.
     Token(PathBuf, String),
-    // JWT authentication source which contains a static token file.
+    // Static bearer token and cluster ID.
     // Note that this token is not refreshed, so its lifetime ought to be longer than ztunnel's
     StaticToken(String, String),
     None,
 }
 
 impl AuthSource {
-    /// Freeze the credential used to open ADS so its cache identity matches the sent JWT.
-    pub(crate) async fn snapshot(&self) -> anyhow::Result<(Self, Option<crate::strng::Strng>)> {
-        let auth = match self {
-            Self::Token(path, cluster_id) => Self::StaticToken(
-                String::from_utf8(load_token(path).await?)?,
-                cluster_id.clone(),
-            ),
-            other => other.clone(),
+    /// Read the token once so ADS sends the same credential used for cache invalidation.
+    pub(crate) async fn snapshot(&self) -> anyhow::Result<(Self, Option<Strng>)> {
+        let Self::Token(path, cluster_id) = self else {
+            return Ok((self.clone(), None));
         };
-        let pod_uid = match &auth {
-            Self::StaticToken(token, _) => pod_uid(token)?,
-            _ => None,
-        };
-        Ok((auth, pod_uid))
+        let token = String::from_utf8(load_token(path).await?)?;
+        let uid = workload_uid(&token);
+        Ok((Self::StaticToken(token, cluster_id.clone()), uid))
     }
 
     pub async fn insert_headers(&self, request: &mut http::HeaderMap) -> anyhow::Result<()> {
@@ -71,33 +70,15 @@ impl AuthSource {
     }
 }
 
-fn pod_uid(token: &str) -> anyhow::Result<Option<crate::strng::Strng>> {
-    use base64::Engine;
-
-    let segments: Vec<_> = token.split('.').collect();
-    if segments.len() != 3 {
-        return Ok(None);
-    }
-    // This only partitions local caches. The control plane still authenticates the JWT.
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(segments[1])
-        .map_err(|_| anyhow::anyhow!("invalid workload JWT payload encoding"))?;
-    #[derive(serde::Deserialize)]
-    struct Claims {
-        #[serde(rename = "kubernetes.io")]
-        kubernetes: Option<Kubernetes>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Kubernetes {
-        pod: Option<Pod>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Pod {
-        uid: crate::strng::Strng,
-    }
-    let claims: Claims = serde_json::from_slice(&payload)
-        .map_err(|_| anyhow::anyhow!("invalid workload JWT claims"))?;
-    Ok(claims.kubernetes.and_then(|k| k.pod).map(|p| p.uid))
+/// The UID is an optional cache key. The control plane authenticates the token.
+fn workload_uid(token: &str) -> Option<Strng> {
+    let (_, payload, _) = token.split('.').collect_tuple()?;
+    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    claims
+        .pointer("/kubernetes.io/pod/uid")?
+        .as_str()
+        .map(Strng::from)
 }
 
 async fn load_token(path: &PathBuf) -> io::Result<Vec<u8>> {
@@ -112,43 +93,18 @@ async fn load_token(path: &PathBuf) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
-
-    fn jwt(uid: &str, sequence: u32) -> String {
-        let claims = serde_json::json!({"kubernetes.io": {"pod": {"uid": uid}}, "jti": sequence});
-        format!(
-            "header.{}.signature",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
-        )
-    }
 
     #[tokio::test]
-    async fn snapshots_follow_projected_token_replacement() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("token");
-        let original = jwt("pod-a", 1);
-        std::fs::write(&path, &original).unwrap();
-        let source = AuthSource::Token(path.clone(), "cluster".into());
-        let (first, uid) = source.snapshot().await.unwrap();
-        assert_eq!(uid.as_deref(), Some("pod-a"));
-        for (id, sequence) in [("pod-a", 2), ("pod-b", 3)] {
-            let next = directory.path().join("next");
-            std::fs::write(&next, jwt(id, sequence)).unwrap();
-            std::fs::rename(next, &path).unwrap();
-            let (_, uid) = source.snapshot().await.unwrap();
-            assert_eq!(uid.as_deref(), Some(id));
-        }
-        let mut headers = http::HeaderMap::new();
-        first.insert_headers(&mut headers).await.unwrap();
-        assert_eq!(headers["authorization"], format!("Bearer {original}"));
+    async fn static_credentials_are_passed_through() {
+        let auth = AuthSource::StaticToken("opaque.v2.key".into(), "cluster".into());
+        assert_eq!(auth.snapshot().await.unwrap(), (auth, None));
     }
 
     #[test]
-    fn optional_pod_binding_does_not_expose_credentials_in_errors() {
-        assert_eq!(pod_uid("opaque-token").unwrap(), None);
-        assert_eq!(pod_uid("header.e30.signature").unwrap(), None);
-        let credential = "header.secret-credential.signature";
-        let error = pod_uid(credential).unwrap_err().to_string();
-        assert!(!error.contains("secret-credential"));
+    fn tokens_without_a_workload_uid() {
+        assert_eq!(workload_uid("opaque-token"), None);
+        assert_eq!(workload_uid("opaque.v2.key"), None);
+        assert_eq!(workload_uid("header.eA.signature"), None);
+        assert_eq!(workload_uid("header.e30.signature"), None);
     }
 }

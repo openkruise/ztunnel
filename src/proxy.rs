@@ -234,8 +234,8 @@ pub struct LocalWorkloadInformation {
 }
 
 impl LocalWorkloadInformation {
-    pub fn pod_uid(&self) -> Option<Strng> {
-        self.full_cert_manager.pod_uid()
+    fn credentials_invalidated(&self) -> tokio_util::sync::CancellationToken {
+        self.full_cert_manager.cache_invalidated()
     }
 
     pub fn new(
